@@ -1,5 +1,6 @@
 // End-to-end test over HTTP. Button clicks are read from the returned HTML the way src/main.ts reads the form.
 import assert from "node:assert/strict";
+import nodeHttp from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -107,11 +108,48 @@ async function click(label: string, edits: Record<string, unknown> = {}) {
 
 const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
 
+function requestHealth(port: number, hostHeader: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = nodeHttp.request(
+      { hostname: "127.0.0.1", port, path: "/health", method: "GET", headers: { host: hostHeader } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 await test("health check", async () => {
   const response = await fetch(new URL("/health", url));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type")?.split(";")[0], "application/json");
   assert.deepEqual(await response.json(), { status: "ok" });
+});
+
+await test("health check rejects a foreign host locally", async () => {
+  const { status, body } = await requestHealth((http.address() as AddressInfo).port, "sp-connector.vercel.app");
+  assert.equal(status, 403);
+  assert.match(body, /Invalid Host: sp-connector\.vercel\.app/);
+});
+
+await test("health check allows the public host on Vercel", async () => {
+  const previous = process.env.VERCEL;
+  process.env.VERCEL = "1";
+  const deployed = createHttpApp().listen(0);
+  try {
+    await new Promise((resolve) => deployed.once("listening", resolve));
+    const { status, body } = await requestHealth((deployed.address() as AddressInfo).port, "sp-connector.vercel.app");
+    assert.equal(status, 200);
+    assert.deepEqual(JSON.parse(body), { status: "ok" });
+  } finally {
+    if (previous === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = previous;
+    deployed.close();
+  }
 });
 
 await test("tools and visibility", async () => {

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import cors from "cors";
+import express from "express";
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -171,8 +172,20 @@ export function createServer(): McpServer {
   return server;
 }
 
-export function createHttpApp() {
-  const app = createMcpExpressApp();
+// Local servers only accept localhost, 127.0.0.1, and [::1]. A Vercel request
+// carries the deployment hostname, so that check answers 403 before /health.
+function expressOptions(): { host?: string; allowedHosts?: string[] } {
+  if (process.env.VERCEL) return { host: "0.0.0.0" };
+  const configured = (process.env.ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((host) => host.trim())
+    .filter(Boolean);
+  if (configured.length === 0) return {};
+  return { allowedHosts: ["localhost", "127.0.0.1", "[::1]", ...configured] };
+}
+
+export function createHttpApp(): ReturnType<typeof express> {
+  const app = createMcpExpressApp(expressOptions());
   app.use(cors({ exposedHeaders: ["Mcp-Session-Id"] }));
   app.get("/health", (_req, res) => {
     res.json({ status: "ok" });
@@ -193,16 +206,22 @@ export function createHttpApp() {
   return app;
 }
 
-async function main() {
-  if (!fs.existsSync(BUNDLE_PATH)) throw new Error(`Missing ${BUNDLE_PATH}. Run "npm run build" first.`);
+const app = createHttpApp();
+export default app;
 
+async function main() {
   if (process.argv.includes("--stdio")) {
+    if (!fs.existsSync(BUNDLE_PATH)) throw new Error(`Missing ${BUNDLE_PATH}. Run "npm run build" first.`);
     await createServer().connect(new StdioServerTransport());
     return;
   }
 
+  if (!process.env.VERCEL && !fs.existsSync(BUNDLE_PATH)) {
+    throw new Error(`Missing ${BUNDLE_PATH}. Run "npm run build" first.`);
+  }
+
   const port = Number(process.env.PORT ?? 3777);
-  createHttpApp().listen(port, () => console.log(`MCP server on http://localhost:${port}/mcp`));
+  app.listen(port, () => console.log(`MCP server on http://localhost:${port}/mcp`));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
