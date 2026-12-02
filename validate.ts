@@ -1,0 +1,267 @@
+// End-to-end test over HTTP. Button clicks are read from the returned HTML the way src/main.ts reads the form.
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { HTML_MIME_TYPE } from "./html.js";
+import { APP_URI, createHttpApp, registrations } from "./server.js";
+
+const http = createHttpApp().listen(0);
+await new Promise((resolve) => http.once("listening", resolve));
+const url = new URL(`http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`);
+
+const client = new Client({ name: "validate", version: "1.0.0" });
+await client.connect(new StreamableHTTPClientTransport(url));
+
+let passed = 0;
+async function test(name: string, fn: () => Promise<void>) {
+  await fn();
+  passed++;
+  console.log(`ok - ${name}`);
+}
+
+const decode = (value: string) =>
+  value.replace(/&amp;|&lt;|&gt;|&quot;|&#39;/g, (entity) => ({ "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" })[entity]!);
+
+function attrs(source: string): Record<string, string | true> {
+  const out: Record<string, string | true> = {};
+  for (const match of source.matchAll(/([A-Za-z_:][\w:.-]*)(?:\s*=\s*"([^"]*)")?/g)) out[match[1]] = match[2] ?? true;
+  return out;
+}
+
+function htmlOf(result: CallToolResult): string {
+  assert.notEqual(result.isError, true, "tool result is not an error");
+  const block = result.content.find((item) => item.type === "resource" && item.resource.mimeType === HTML_MIME_TYPE);
+  assert.ok(block && block.type === "resource" && "text" in block.resource, "one HTML resource");
+  const structured = result.structuredContent as { mimeType?: string; html?: string; target?: string; query?: string };
+  assert.equal(structured?.mimeType, HTML_MIME_TYPE);
+  assert.equal(structured?.html, block.resource.text);
+  if (structured?.target === undefined) {
+    assert.deepEqual(result.structuredContent, { mimeType: HTML_MIME_TYPE, html: block.resource.text });
+  } else {
+    assert.equal(structured.target, "locations");
+    assert.equal(typeof structured.query, "string");
+    assert.deepEqual(result.structuredContent, {
+      mimeType: HTML_MIME_TYPE,
+      html: block.resource.text,
+      target: "locations",
+      query: structured.query,
+    });
+  }
+  return block.resource.text;
+}
+
+// Same rules as formArguments in src/main.ts.
+function formArguments(html: string): Record<string, unknown> {
+  const data = new Map<string, string[]>();
+  for (const match of html.matchAll(/<input\b([^>]*)>/g)) {
+    const input = attrs(match[1]);
+    if (typeof input.name !== "string") continue;
+    const type = typeof input.type === "string" ? input.type : "text";
+    if ((type === "checkbox" || type === "radio") && !("checked" in input)) continue;
+    const values = data.get(input.name) ?? [];
+    values.push(typeof input.value === "string" ? decode(input.value) : "");
+    data.set(input.name, values);
+  }
+  const args: Record<string, unknown> = {};
+  for (const [name, values] of data) args[name] = values.length > 1 ? values : values[0];
+  for (const match of html.matchAll(/<input\b([^>]*)>/g)) {
+    const input = attrs(match[1]);
+    if (input.type !== "checkbox" || input.value !== "true" || typeof input.name !== "string") continue;
+    if (!data.has(input.name)) args[input.name] = false;
+    else args[input.name] = true;
+  }
+  return args;
+}
+
+function button(html: string, label: string): { tool: string; action?: string; step?: string } {
+  for (const match of html.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)) {
+    if (match[2] !== label) continue;
+    const attributes = attrs(match[1]);
+    assert.equal(attributes["data-tool"], "open_registration_form");
+    return {
+      tool: attributes["data-tool"],
+      action: typeof attributes["data-action"] === "string" ? attributes["data-action"] : undefined,
+      step: typeof attributes["data-step"] === "string" ? attributes["data-step"] : undefined,
+    };
+  }
+  assert.fail(`no ${label} button`);
+}
+
+let html = "";
+async function call(name: string, args: Record<string, unknown>) {
+  const result = (await client.callTool({ name, arguments: args })) as CallToolResult;
+  html = htmlOf(result);
+  return result;
+}
+
+async function click(label: string, edits: Record<string, unknown> = {}) {
+  const pressed = button(html, label);
+  const args = { ...formArguments(html), ...edits };
+  if (pressed.action) args.action = pressed.action;
+  if (pressed.step) args.step = Number(pressed.step);
+  return call(pressed.tool, args);
+}
+
+const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+
+await test("health check", async () => {
+  const response = await fetch(new URL("/health", url));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type")?.split(";")[0], "application/json");
+  assert.deepEqual(await response.json(), { status: "ok" });
+});
+
+await test("tools and visibility", async () => {
+  const { tools } = await client.listTools();
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+  assert.deepEqual(Object.keys(byName).sort(), ["open_registration_form", "search_locations"]);
+  const ui = (byName.open_registration_form._meta as { ui: { resourceUri?: string; visibility: string[] } }).ui;
+  assert.equal(ui.resourceUri, APP_URI);
+  assert.deepEqual(ui.visibility, ["model", "app"]);
+  const searchUi = (byName.search_locations._meta as { ui: { resourceUri?: string; visibility: string[] } }).ui;
+  assert.equal(searchUi.resourceUri, undefined);
+  assert.deepEqual(searchUi.visibility, ["app"]);
+});
+
+await test("blank search lists the first locations", async () => {
+  const result = (await client.callTool({ name: "search_locations", arguments: {} })) as CallToolResult;
+  const list = htmlOf(result);
+  assert.equal((result.structuredContent as { query: string }).query, "");
+  assert.equal(list.match(/data-location=/g)?.length, 8);
+  assert.match(list, /data-location="LIS"/);
+  assert.match(list, /Lisbon, Portugal \(LIS\)/);
+});
+
+await test("typed search filters the list", async () => {
+  const result = (await client.callTool({ name: "search_locations", arguments: { query: "lis" } })) as CallToolResult;
+  const list = htmlOf(result);
+  assert.equal((result.structuredContent as { query: string }).query, "lis");
+  assert.match(list, /data-location="LIS"/);
+  assert.doesNotMatch(list, /data-location="NYC"/);
+});
+
+await test("unknown search is empty", async () => {
+  const result = (await client.callTool({ name: "search_locations", arguments: { query: "zzzz" } })) as CallToolResult;
+  const list = htmlOf(result);
+  assert.match(list, /No locations/);
+  assert.doesNotMatch(list, /data-location=/);
+});
+
+await test("ui:// resource is a single-file MCP App", async () => {
+  const { contents } = await client.readResource({ uri: APP_URI });
+  assert.equal(contents.length, 1);
+  assert.equal(contents[0].mimeType, RESOURCE_MIME_TYPE);
+  const htmlText = "text" in contents[0] ? contents[0].text : "";
+  assert.match(htmlText, /<main id="view"><\/main>/);
+  assert.doesNotMatch(htmlText, /<script[^>]+src=/, "no external scripts");
+  assert.doesNotMatch(htmlText, /<link[^>]+rel="stylesheet"/, "no external stylesheets");
+});
+
+await test("open shows step 1", async () => {
+  await call("open_registration_form", {});
+  assert.match(html, /Step 1 of 3/);
+  assert.match(html, /name="name"/);
+  assert.match(html, /name="email"/);
+  assert.match(html, /id="location-query"/);
+  assert.match(html, /id="location-results"/);
+  assert.match(html, /data-location="LIS"/);
+  assert.equal(formArguments(html).name, "");
+  assert.equal(formArguments(html).location, "");
+});
+
+await test("step 1 rejects a bad email on the server", async () => {
+  await click("Next", { name: "Ada Lovelace", email: "not-an-email" });
+  assert.match(html, /Step 1 of 3/);
+  assert.match(html, /Enter a valid email/);
+  assert.match(html, /value="Ada Lovelace"/);
+});
+
+await test("step 1 requires a known location", async () => {
+  await click("Next", { email: "ada@example.com" });
+  assert.match(html, /Step 1 of 3/);
+  assert.match(html, /Pick a location/);
+  const rejected = (await client.callTool({
+    name: "open_registration_form",
+    arguments: { action: "next", step: 1, name: "Ada Lovelace", email: "ada@example.com", location: "NOPE" },
+  })) as CallToolResult;
+  assert.match(htmlOf(rejected), /Pick a location/);
+});
+
+await test("step 1 to step 2", async () => {
+  await click("Next", { location: "LIS" });
+  assert.match(html, /Step 2 of 3/);
+  assert.match(html, /value="Ada Lovelace"/, "name carried in a hidden field");
+  assert.equal(formArguments(html).location, "LIS");
+  assert.doesNotMatch(html, /class="error">[^<]/);
+});
+
+await test("step 2 rejects a past date", async () => {
+  await click("Next", { date: "2000-01-01" });
+  assert.match(html, /Step 2 of 3/);
+  assert.match(html, /Pick today or a later day/);
+});
+
+await test("back keeps values", async () => {
+  await click("Back", { ticket: "vip", date: tomorrow });
+  assert.match(html, /Step 1 of 3/);
+  assert.equal(formArguments(html).email, "ada@example.com");
+  assert.equal(formArguments(html).location, "LIS");
+  assert.match(html, /value="Lisbon, Portugal \(LIS\)"/);
+  await click("Next");
+  assert.equal(formArguments(html).ticket, "vip");
+  assert.equal(formArguments(html).date, tomorrow);
+});
+
+await test("step 2 to review", async () => {
+  await click("Next", { dietary: ["vegan"], newsletter: true });
+  assert.match(html, /Step 3 of 3/);
+  assert.match(html, /Ada Lovelace/);
+  assert.match(html, />Lisbon, Portugal \(LIS\)</);
+  assert.match(html, />VIP</);
+  assert.match(html, />Vegan</);
+  assert.match(html, />Yes</);
+  assert.equal(formArguments(html).confirmed, false);
+});
+
+await test("submit needs confirmation", async () => {
+  await click("Submit");
+  assert.match(html, /Step 3 of 3/);
+  assert.match(html, /Confirm the details first/);
+  assert.equal(registrations.size, 0);
+});
+
+await test("submit stores the registration", async () => {
+  const result = await click("Submit", { confirmed: true });
+  assert.match(html, /You're registered/);
+  assert.equal(registrations.size, 1);
+  const [saved] = registrations.values();
+  assert.equal(saved.email, "ada@example.com");
+  assert.equal(saved.location, "LIS");
+  assert.deepEqual(saved.ticket, ["vip"]);
+  assert.match(html, /Lisbon, Portugal \(LIS\)/);
+  assert.match(html, new RegExp(saved.reference));
+  assert.match(JSON.stringify(result.content[0]), new RegExp(saved.reference));
+});
+
+await test("submit re-validates every step", async () => {
+  const result = (await client.callTool({
+    name: "open_registration_form",
+    arguments: { action: "submit", name: "", email: "x@example.com", ticket: "vip", date: tomorrow, newsletter: false, confirmed: true },
+  })) as CallToolResult;
+  assert.match(htmlOf(result), /Name is required/);
+  assert.equal(registrations.size, 1);
+});
+
+await test("restart clears the form", async () => {
+  await click("Register someone else");
+  assert.match(html, /Step 1 of 3/);
+  assert.equal(formArguments(html).name, "");
+  assert.equal(formArguments(html).location, "");
+});
+
+await client.close();
+http.close();
+console.log(`\n${passed} passed`);
