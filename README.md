@@ -34,8 +34,7 @@ Node 24.
 
 ```bash
 cd mcp-type4_1-server && npm install
-npm run dev            # builds dist/index.html, then serves http://localhost:3777/mcp
-npm run start:stdio    # stdio, for desktop MCP hosts (run npm run build first)
+npm run dev            # builds dist/index.html, then serves Streamable HTTP at http://localhost:3777/mcp
 ```
 
 Set `PORT` to use another port.

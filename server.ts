@@ -7,7 +7,6 @@ import express from "express";
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -210,12 +209,6 @@ const app = createHttpApp();
 export default app;
 
 async function main() {
-  if (process.argv.includes("--stdio")) {
-    if (!fs.existsSync(BUNDLE_PATH)) throw new Error(`Missing ${BUNDLE_PATH}. Run "npm run build" first.`);
-    await createServer().connect(new StdioServerTransport());
-    return;
-  }
-
   if (!process.env.VERCEL && !fs.existsSync(BUNDLE_PATH)) {
     throw new Error(`Missing ${BUNDLE_PATH}. Run "npm run build" first.`);
   }
