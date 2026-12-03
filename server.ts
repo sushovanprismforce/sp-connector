@@ -85,7 +85,7 @@ function result(summary: string, html: string, locationSearch?: { query: string 
       {
         type: "resource",
         resource: {
-          uri: locationSearch ? "html://registration/locations" : "html://registration/form",
+          uri: locationSearch ? "ui://registration/locations" : "ui://registration/form",
           mimeType: HTML_MIME_TYPE,
           text: html,
         },
