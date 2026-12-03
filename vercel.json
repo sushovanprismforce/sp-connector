@@ -1,4 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "express"
+  "framework": "express",
+  "functions": {
+    "server.ts": {
+      "includeFiles": "dist/**"
+    }
+  }
 }
