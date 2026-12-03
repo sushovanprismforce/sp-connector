@@ -7,7 +7,8 @@ A three-step event registration form, delivered as an MCP App. The server return
 The shell still follows the MCP Apps setup from [Render A2UI Inside an MCP App](https://a2ui.org/guides/a2ui-in-mcp-apps/): one `ui://registration/app` resource (`text/html;profile=mcp-app`), built to a single file with Vite and `vite-plugin-singlefile`, and `App` from `@modelcontextprotocol/ext-apps` for the handshake. The tool results are plain HTML instead of A2UI messages.
 
 - `src/main.ts` puts a step's HTML into `#view`. A button with `data-tool` calls `app.callServerTool` with the form fields, including hidden fields that carry the other steps. The location field calls `search_locations` while the user types and inserts only that list under the field. The app follows the host's light or dark theme.
-- Each tool result has a short text summary, an embedded resource with MIME `text/html`, and the same HTML in `structuredContent` (`{ mimeType, html }`). Claude Desktop turns embedded resources into plain text before the app sees them, but it forwards `structuredContent`. The app reads the resource first and falls back to `structuredContent`.
+- Each tool result has a short text summary and the step HTML in `structuredContent` (`{ mimeType: "text/html", html }`). The result has no embedded resource, so the only `ui://` URI is the registered app.
+- The server declares the MCP Apps extension, `io.modelcontextprotocol/ui`, in its initialize capabilities.
 - After a successful submit the app calls `app.updateModelContext` with the reference and the submitted fields. Claude keeps that for the user's next message and does not reply on its own. Each submit replaces the previous context. A rejected submit stays on the form and stores nothing.
 - The server uses `registerAppResource` and `registerAppTool` from `@modelcontextprotocol/ext-apps/server`, with `McpServer` from `@modelcontextprotocol/sdk`.
 

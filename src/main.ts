@@ -15,12 +15,6 @@ function showStatus(message: string): void {
 }
 
 function htmlFrom(result: CallToolResult): string | undefined {
-  for (const block of result.content ?? []) {
-    if (block.type === "resource" && "text" in block.resource && block.resource.mimeType === HTML_MIME_TYPE) {
-      return block.resource.text;
-    }
-  }
-  // Hosts that flatten embedded resources still forward structuredContent to the view.
   const structured = result.structuredContent as { mimeType?: string; html?: unknown } | undefined;
   if (structured?.mimeType === HTML_MIME_TYPE && typeof structured.html === "string") return structured.html;
   return undefined;
@@ -52,7 +46,8 @@ function applyToolResult(result: CallToolResult): void {
     view.innerHTML = html;
     return;
   }
-  const kinds = (result.content ?? []).map((block) => (block.type === "resource" ? `resource(${block.resource.mimeType})` : block.type));
+  const kinds: string[] = (result.content ?? []).map((block) => block.type);
+  if (result.structuredContent) kinds.push("structuredContent");
   showStatus(`No HTML in the tool result. Received: ${kinds.join(", ") || "nothing"}.`);
 }
 

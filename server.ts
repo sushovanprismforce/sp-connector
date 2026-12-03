@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import cors from "cors";
 import express from "express";
-import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { EXTENSION_ID, RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -73,24 +73,14 @@ const readForm = (args: Record<string, unknown>): FormValues => ({
 });
 const firstError = (error: z.ZodError) => error.issues[0]?.message ?? "Invalid input";
 
-// Some hosts (Claude) flatten embedded resources to text before the view sees them,
-// so the HTML also goes in structuredContent, the MCP Apps field for UI data.
+// The HTML goes only in structuredContent, the MCP Apps field for UI data. An embedded
+// ui:// resource would point hosts at a URI that resources/read cannot resolve.
 function result(summary: string, html: string, locationSearch?: { query: string }): CallToolResult {
   const structuredContent = locationSearch
     ? { mimeType: HTML_MIME_TYPE, html, target: "locations" as const, query: locationSearch.query }
     : { mimeType: HTML_MIME_TYPE, html };
   return {
-    content: [
-      { type: "text", text: summary },
-      {
-        type: "resource",
-        resource: {
-          uri: locationSearch ? "ui://registration/locations" : "ui://registration/form",
-          mimeType: HTML_MIME_TYPE,
-          text: html,
-        },
-      },
-    ],
+    content: [{ type: "text", text: summary }],
     structuredContent,
   };
 }
@@ -101,7 +91,10 @@ function showStep(step: Step, form: FormValues, error?: string): CallToolResult 
 }
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "registration-html-mcp-app-1", version: "1.0.0" });
+  const server = new McpServer(
+    { name: "registration-html-mcp-app-1", version: "1.0.0" },
+    { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } } },
+  );
 
   registerAppResource(
     server,

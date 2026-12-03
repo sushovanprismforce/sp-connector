@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { EXTENSION_ID, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { HTML_MIME_TYPE } from "./html.js";
 import { APP_URI, createHttpApp, registrations } from "./server.js";
 
@@ -34,24 +34,28 @@ function attrs(source: string): Record<string, string | true> {
 
 function htmlOf(result: CallToolResult): string {
   assert.notEqual(result.isError, true, "tool result is not an error");
-  const block = result.content.find((item) => item.type === "resource" && item.resource.mimeType === HTML_MIME_TYPE);
-  assert.ok(block && block.type === "resource" && "text" in block.resource, "one HTML resource");
+  assert.deepEqual(
+    result.content.map((item) => item.type),
+    ["text"],
+    "only a text summary, no embedded resource",
+  );
   const structured = result.structuredContent as { mimeType?: string; html?: string; target?: string; query?: string };
   assert.equal(structured?.mimeType, HTML_MIME_TYPE);
-  assert.equal(structured?.html, block.resource.text);
-  if (structured?.target === undefined) {
-    assert.deepEqual(result.structuredContent, { mimeType: HTML_MIME_TYPE, html: block.resource.text });
+  assert.equal(typeof structured.html, "string");
+  const html = structured.html!;
+  if (structured.target === undefined) {
+    assert.deepEqual(result.structuredContent, { mimeType: HTML_MIME_TYPE, html });
   } else {
     assert.equal(structured.target, "locations");
     assert.equal(typeof structured.query, "string");
     assert.deepEqual(result.structuredContent, {
       mimeType: HTML_MIME_TYPE,
-      html: block.resource.text,
+      html,
       target: "locations",
       query: structured.query,
     });
   }
-  return block.resource.text;
+  return html;
 }
 
 // Same rules as formArguments in src/main.ts.
@@ -150,6 +154,19 @@ await test("health check allows the public host on Vercel", async () => {
     else process.env.VERCEL = previous;
     deployed.close();
   }
+});
+
+await test("server declares the MCP Apps extension", async () => {
+  const extensions = (client.getServerCapabilities() as { extensions?: Record<string, { mimeTypes?: string[] }> })?.extensions;
+  assert.deepEqual(extensions?.[EXTENSION_ID], { mimeTypes: [RESOURCE_MIME_TYPE] });
+});
+
+await test("every ui:// resource is registered", async () => {
+  const { resources } = await client.listResources();
+  assert.deepEqual(
+    resources.map((resource) => resource.uri),
+    [APP_URI],
+  );
 });
 
 await test("tools and visibility", async () => {
