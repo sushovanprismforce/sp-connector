@@ -1,4 +1,5 @@
-// Event registration as an MCP App. Tool results are HTML forms, not A2UI.
+// Event registration as an MCP App. Tool results carry the step as HTML in structuredContent
+// for the MCP App, and as an A2UI v0.9 surface in an application/a2ui+json content block.
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,6 +16,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { A2UI_ACTIONS, A2UI_MIME_TYPE, A2UI_URI, a2uiStep, type A2uiActionName } from "./a2ui.js";
 import {
   DIETARY,
   HTML_MIME_TYPE,
@@ -123,18 +125,84 @@ function result(
   };
 }
 
-function showStep(
-  step: Step,
-  form: FormValues,
-  error?: string,
-): CallToolResult {
-  const shown = step === 3 ? form : { ...form, confirmed: false };
-  return result(
-    `Registration form, step ${step} of 3.`,
-    stepHtml(step, shown, { error }),
-  );
+interface Outcome {
+  summary: string;
+  step: Step | "done";
+  form: FormValues;
+  error?: string;
+  reference?: string;
 }
-//comment
+
+function showStep(step: Step, form: FormValues): Outcome {
+  const shown = step === 3 ? form : { ...form, confirmed: false };
+  return { summary: `Registration form, step ${step} of 3.`, step, form: shown };
+}
+
+function runRegistration(
+  action: A2uiActionName | undefined,
+  step: number | undefined,
+  raw: Record<string, unknown>,
+): Outcome {
+  if (!action || action === "restart") return showStep(1, emptyForm());
+  const form = readForm(raw);
+  if (action === "back") return showStep(step === 3 ? 2 : 1, form);
+  if (action === "submit") {
+    const parsed = fullForm.safeParse(form);
+    if (!parsed.success) {
+      const error = firstError(parsed.error);
+      return { summary: `Submit: ${error}`, step: 3, form, error };
+    }
+    const saved = { ...parsed.data, name: parsed.data.name.trim() };
+    const reference = `REG-${randomUUID().slice(0, 6).toUpperCase()}`;
+    registrations.set(reference, {
+      ...saved,
+      reference,
+      submittedAt: new Date().toISOString(),
+    });
+    return {
+      summary: `Registration ${reference} submitted for ${saved.name}.`,
+      step: "done",
+      form: saved,
+      reference,
+    };
+  }
+  const current = step === 2 ? 2 : 1;
+  const parsed = STEP_SCHEMAS[current].safeParse(form);
+  if (!parsed.success) {
+    const error = firstError(parsed.error);
+    return { summary: `Step ${current}: ${error}`, step: current, form, error };
+  }
+  return showStep((current + 1) as Step, form);
+}
+
+// The A2UI block is for the renderer only, so the raw JSON stays out of the model's context.
+function respond(outcome: Outcome): CallToolResult {
+  const extras = { error: outcome.error, reference: outcome.reference };
+  const html = stepHtml(outcome.step, outcome.form, extras);
+  return {
+    content: [
+      { type: "text", text: outcome.summary },
+      {
+        type: "resource",
+        resource: {
+          uri: A2UI_URI,
+          mimeType: A2UI_MIME_TYPE,
+          text: JSON.stringify(a2uiStep(outcome.step, outcome.form, extras)),
+        },
+        annotations: { audience: ["user"] },
+      },
+    ],
+    structuredContent: { mimeType: HTML_MIME_TYPE, html },
+  };
+}
+
+// A2UI ChoicePicker values are string arrays, and DateTimeInput may add a time.
+function fromA2uiContext(context: Record<string, unknown>): Record<string, unknown> {
+  const location = Array.isArray(context.location) ? context.location[0] : context.location;
+  const date = typeof context.date === "string" ? context.date.slice(0, 10) : context.date;
+  return { ...context, location, date };
+}
+
 export function createServer(): McpServer {
   const server = new McpServer(
     { name: "registration-html-mcp-app-1", version: "1.0.0" },
@@ -187,37 +255,51 @@ export function createServer(): McpServer {
       },
       _meta: { ui: { resourceUri: APP_URI, visibility: ["model", "app"] } },
     },
-    async ({ action, step, ...raw }) => {
-      if (!action || action === "restart") return showStep(1, emptyForm());
-      const form = readForm(raw);
-      if (action === "back") return showStep(step === 3 ? 2 : 1, form);
-      if (action === "submit") {
-        const parsed = fullForm.safeParse(form);
-        if (!parsed.success)
-          return result(
-            `Submit: ${firstError(parsed.error)}`,
-            stepHtml(3, form, { error: firstError(parsed.error) }),
-          );
-        const saved = { ...parsed.data, name: parsed.data.name.trim() };
-        const reference = `REG-${randomUUID().slice(0, 6).toUpperCase()}`;
-        registrations.set(reference, {
-          ...saved,
-          reference,
-          submittedAt: new Date().toISOString(),
-        });
-        return result(
-          `Registration ${reference} submitted for ${saved.name}.`,
-          stepHtml("done", saved, { reference }),
-        );
+    async ({ action, step, ...raw }) => respond(runRegistration(action, step, raw)),
+  );
+
+  server.registerResource(
+    "Registration A2UI surface",
+    A2UI_URI,
+    {
+      description: "A2UI v0.9 surface for step 1 of the registration form, using the Basic Catalog.",
+      mimeType: A2UI_MIME_TYPE,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: A2UI_URI,
+          mimeType: A2UI_MIME_TYPE,
+          text: JSON.stringify(a2uiStep(1, emptyForm())),
+        },
+      ],
+    }),
+  );
+
+  server.registerTool(
+    "a2ui_action",
+    {
+      title: "A2UI Action",
+      description:
+        "Handles button actions from the registration form's A2UI surface. The host forwards these; " +
+        "the name is next, back, submit, or restart, and context carries the form values.",
+      inputSchema: {
+        name: z.string().describe("The A2UI action name."),
+        surfaceId: z.string().optional(),
+        sourceComponentId: z.string().optional(),
+        timestamp: z.string().optional(),
+        context: z.record(z.string(), z.unknown()).optional(),
+      },
+    },
+    async ({ name, context = {} }) => {
+      if (!(A2UI_ACTIONS as readonly string[]).includes(name)) {
+        return {
+          content: [{ type: "text", text: `Unknown action "${name}". Use next, back, submit, or restart.` }],
+          isError: true,
+        };
       }
-      const current = step === 2 ? 2 : 1;
-      const parsed = STEP_SCHEMAS[current].safeParse(form);
-      if (!parsed.success)
-        return result(
-          `Step ${current}: ${firstError(parsed.error)}`,
-          stepHtml(current, form, { error: firstError(parsed.error) }),
-        );
-      return showStep((current + 1) as Step, form);
+      const { step, ...raw } = fromA2uiContext(context);
+      return respond(runRegistration(name as A2uiActionName, Number(step) || undefined, raw));
     },
   );
 

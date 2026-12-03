@@ -1,6 +1,6 @@
 # mcp-type4_1-server
 
-A three-step event registration form, delivered as an MCP App. The server returns HTML for each step. This copy does not use A2UI.
+A three-step event registration form, delivered as an MCP App. The server returns HTML for each step, and the same step as an A2UI v0.9 surface for hosts that render A2UI natively.
 
 ## Approach
 
@@ -9,6 +9,7 @@ The shell still follows the MCP Apps setup from [Render A2UI Inside an MCP App](
 - `src/main.ts` puts a step's HTML into `#view`. A button with `data-tool` calls `app.callServerTool` with the form fields, including hidden fields that carry the other steps. The location field calls `search_locations` while the user types and inserts only that list under the field. The app follows the host's light or dark theme.
 - Each tool result has a short text summary and the step HTML in `structuredContent` (`{ mimeType: "text/html", html }`). The result has no embedded resource, so the only `ui://` URI is the registered app.
 - The server declares the MCP Apps extension, `io.modelcontextprotocol/ui`, in its initialize capabilities.
+- Form steps also carry an embedded resource `a2ui://registration/form` with MIME `application/a2ui+json`. Its text is a v0.9 message array (`createSurface`, `updateComponents`, `updateDataModel`) using the Basic Catalog, built in `a2ui.ts`. The block has `annotations.audience: ["user"]` so the JSON stays out of the model's context. Each result creates a new surface. The location field is a filterable `ChoicePicker`, so the A2UI form needs no search calls. `resources/read` on `a2ui://registration/form` returns step 1.
 - After a successful submit the app calls `app.updateModelContext` with the reference and the submitted fields. Claude keeps that for the user's next message and does not reply on its own. Each submit replaces the previous context. A rejected submit stays on the form and stores nothing.
 - The server uses `registerAppResource` and `registerAppTool` from `@modelcontextprotocol/ext-apps/server`, with `McpServer` from `@modelcontextprotocol/sdk`.
 
@@ -17,6 +18,8 @@ Any host that supports MCP Apps (`ui://` iframes) can show the form. The host do
 ## Tools
 
 `open_registration_form` has visibility `["model", "app"]`, so Claude and the form can both call it. It points at the app with `_meta.ui.resourceUri`. Call it with no arguments to open step 1. The buttons call it again with `action` set to `next`, `back`, `submit`, or `restart`, plus the form fields. Omit `action` or pass `restart` to get an empty step 1.
+
+`a2ui_action` handles button presses from the A2UI surface. The host forwards each A2UI `action` event with `name` (`next`, `back`, `submit`, `restart`), `surfaceId`, `sourceComponentId`, `timestamp`, and `context`, which carries the form values from the surface's data model. It returns the next step in both formats.
 
 `search_locations` has visibility `["app"]`, so only the form calls it. It takes a `query` and searches a fixed list of cities. A blank query returns the first eight. The result is the suggestion list, marked `structuredContent.target = "locations"`, and the app inserts it into the open form.
 
