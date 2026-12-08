@@ -1,5 +1,5 @@
-// Event registration as an MCP App. Tool results carry the step as HTML in structuredContent
-// for the MCP App, and as an A2UI v0.9 surface in an application/a2ui+json content block.
+// Event registration as an MCP App. Every UI result is an A2UI v1.0 surface, carried in an
+// application/a2ui+json content block. The MCP App bundle renders those surfaces.
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,17 +16,16 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { A2UI_ACTIONS, A2UI_MIME_TYPE, A2UI_URI, a2uiStep, type A2uiActionName } from "./a2ui.js";
 import {
-  DIETARY,
-  HTML_MIME_TYPE,
-  TICKETS,
-  emptyForm,
-  locationListHtml,
-  stepHtml,
-  type FormValues,
-  type Step,
-} from "./html.js";
+  A2UI_ACTIONS,
+  A2UI_LOCATIONS_URI,
+  A2UI_MIME_TYPE,
+  A2UI_URI,
+  a2uiStep,
+  locationResults,
+  type A2uiActionName,
+} from "./a2ui.js";
+import { DIETARY, TICKETS, emptyForm, type FormValues, type Step } from "./form.js";
 import { locationByCode, searchLocations } from "./locations.js";
 
 export const APP_URI = "ui://registration/app";
@@ -104,24 +103,18 @@ const readForm = (args: Record<string, unknown>): FormValues => ({
 const firstError = (error: z.ZodError) =>
   error.issues[0]?.message ?? "Invalid input";
 
-// The HTML goes only in structuredContent, the MCP Apps field for UI data. An embedded
-// ui:// resource would point hosts at a URI that resources/read cannot resolve.
-function result(
-  summary: string,
-  html: string,
-  locationSearch?: { query: string },
-): CallToolResult {
-  const structuredContent = locationSearch
-    ? {
-        mimeType: HTML_MIME_TYPE,
-        html,
-        target: "locations" as const,
-        query: locationSearch.query,
-      }
-    : { mimeType: HTML_MIME_TYPE, html };
+// The A2UI JSON goes in an embedded resource for the view only (audience "user"). The text
+// summary is the one part the model reads. No HTML is sent.
+function a2uiResult(summary: string, uri: string, messages: unknown[]): CallToolResult {
   return {
-    content: [{ type: "text", text: summary }],
-    structuredContent,
+    content: [
+      { type: "text", text: summary },
+      {
+        type: "resource",
+        resource: { uri, mimeType: A2UI_MIME_TYPE, text: JSON.stringify(messages) },
+        annotations: { audience: ["user"] },
+      },
+    ],
   };
 }
 
@@ -175,25 +168,9 @@ function runRegistration(
   return showStep((current + 1) as Step, form);
 }
 
-// The A2UI block is for the renderer only, so the raw JSON stays out of the model's context.
 function respond(outcome: Outcome): CallToolResult {
   const extras = { error: outcome.error, reference: outcome.reference };
-  const html = stepHtml(outcome.step, outcome.form, extras);
-  return {
-    content: [
-      { type: "text", text: outcome.summary },
-      {
-        type: "resource",
-        resource: {
-          uri: A2UI_URI,
-          mimeType: A2UI_MIME_TYPE,
-          text: JSON.stringify(a2uiStep(outcome.step, outcome.form, extras)),
-        },
-        annotations: { audience: ["user"] },
-      },
-    ],
-    structuredContent: { mimeType: HTML_MIME_TYPE, html },
-  };
+  return a2uiResult(outcome.summary, A2UI_URI, a2uiStep(outcome.step, outcome.form, extras));
 }
 
 // A2UI ChoicePicker values are string arrays, and DateTimeInput may add a time.
@@ -205,7 +182,7 @@ function fromA2uiContext(context: Record<string, unknown>): Record<string, unkno
 
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "registration-html-mcp-app-1", version: "1.0.0" },
+    { name: "registration-a2ui-mcp-app", version: "1.0.0" },
     {
       capabilities: {
         extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } },
@@ -219,7 +196,7 @@ export function createServer(): McpServer {
     APP_URI,
     {
       description:
-        "Self-contained MCP App that renders HTML returned by the registration tools.",
+        "Self-contained MCP App that renders the A2UI surfaces returned by the registration tools.",
       mimeType: RESOURCE_MIME_TYPE,
     },
     async () => ({
@@ -241,7 +218,7 @@ export function createServer(): McpServer {
       description:
         "Opens a three-step event registration form. Call it with no arguments. " +
         "The form itself calls this tool again to move between steps and to submit. " +
-        "Step 1 includes a location chosen from the list.",
+        "Step 1 includes a location search.",
       inputSchema: {
         action: z
           .enum(["next", "back", "submit", "restart"])
@@ -262,7 +239,7 @@ export function createServer(): McpServer {
     "Registration A2UI surface",
     A2UI_URI,
     {
-      description: "A2UI v0.9 surface for step 1 of the registration form, using the Basic Catalog.",
+      description: "A2UI v1.0 surface for step 1 of the registration form, using the Basic Catalog.",
       mimeType: A2UI_MIME_TYPE,
     },
     async () => ({
@@ -271,6 +248,24 @@ export function createServer(): McpServer {
           uri: A2UI_URI,
           mimeType: A2UI_MIME_TYPE,
           text: JSON.stringify(a2uiStep(1, emptyForm())),
+        },
+      ],
+    }),
+  );
+
+  server.registerResource(
+    "Registration location results",
+    A2UI_LOCATIONS_URI,
+    {
+      description: "A2UI v1.0 list of location matches, as search_locations returns it. Shown here for a blank search.",
+      mimeType: A2UI_MIME_TYPE,
+    },
+    async () => ({
+      contents: [
+        {
+          uri: A2UI_LOCATIONS_URI,
+          mimeType: A2UI_MIME_TYPE,
+          text: JSON.stringify(locationResults("")),
         },
       ],
     }),
@@ -309,13 +304,13 @@ export function createServer(): McpServer {
     {
       title: "Search Locations",
       description:
-        "Searches the location list for the registration form. The form calls this as the user types. " +
-        "A blank query returns the first locations. The result is the suggestion list, not a new page.",
+        "Searches the location list for the registration form. The form calls this when the user " +
+        "presses Search. A blank query returns the first locations. The result is an A2UI list of matches.",
       inputSchema: {
         query: z
           .string()
           .optional()
-          .describe("Text typed into the location field."),
+          .describe("Text typed into the location search field."),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
@@ -325,7 +320,7 @@ export function createServer(): McpServer {
         matches.length === 0
           ? "No locations."
           : `${matches.length} location${matches.length === 1 ? "" : "s"}.`;
-      return result(summary, locationListHtml(query), { query });
+      return a2uiResult(summary, A2UI_LOCATIONS_URI, locationResults(query));
     },
   );
 
