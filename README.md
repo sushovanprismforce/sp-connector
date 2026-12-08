@@ -1,27 +1,26 @@
 # mcp-type4_1-server
 
-A three-step event registration form, delivered as an MCP App. Every UI result is an A2UI v1.0 surface, and the MCP App renders it.
+A three-step event registration form over MCP. Every UI result is an A2UI v1.0 surface. Tools link to it two ways: an `a2ui://` layout for A2UI hosts, and a `ui://` MCP App for MCP Apps hosts such as Gemini.
 
 ## Approach
 
-The app shell follows [Render A2UI Inside an MCP App](https://a2ui.org/guides/a2ui-in-mcp-apps/): one `ui://registration/app` resource (`text/html;profile=mcp-app`), built to a single file with Vite and `vite-plugin-singlefile`, and `App` from `@modelcontextprotocol/ext-apps` for the handshake. The bundle includes the A2UI renderer (`@a2ui/lit`, `@a2ui/web_core`), so the host does not need one.
-
-- `src/main.ts` feeds every `application/a2ui+json` resource from a tool result into a `MessageProcessor` and renders the surface with `<a2ui-surface>`. Button actions are forwarded to the server: form steps go to `a2ui_action`, and the location search goes to `search_locations`. The view handles choosing a location itself.
-- Tool results carry a short text summary and A2UI JSON in an embedded resource (`annotations.audience: ["user"]`, so the JSON stays out of the model's context). There is no `structuredContent` and no HTML.
-- The server declares the MCP Apps extension, `io.modelcontextprotocol/ui`, in its initialize capabilities.
-- Form steps use `a2ui://registration/form`, and location results use `a2ui://registration/locations`. Both are registered resources, and `resources/read` returns a valid surface for each. The surfaces are built in `a2ui.ts` as v1.0 messages (`createSurface`, `updateComponents`, `updateDataModel`) with the v1.0 Basic Catalog. Bindings use `{"@path": "/field"}`, and titles are Markdown headings because v1.0 `Text` variants are only `caption` and `body`.
+- **MCP App (`ui://`)**: `ui://registration/app` (`text/html;profile=mcp-app`) is one file, built with Vite and `vite-plugin-singlefile`, following [Render A2UI Inside an MCP App](https://a2ui.org/guides/a2ui-in-mcp-apps/). `App` from `@modelcontextprotocol/ext-apps` does the handshake. The bundle includes the A2UI renderer (`@a2ui/lit`, `@a2ui/web_core`), so the host does not need one.
+- **A2UI layouts (`a2ui://`)**: `a2ui://registration/form` and `a2ui://registration/locations` are served as `application/a2ui+json` under the [A2UI MCP extension](https://a2ui.org/specification/v1_0/) (`org.a2ui/ui`). `resources/read` returns a valid surface for each. The surfaces are built in `a2ui.ts` as v1.0 messages (`createSurface`, `updateComponents`, `updateDataModel`) with the v1.0 Basic Catalog. Bindings use `{"@path": "/field"}`, and titles are Markdown headings because v1.0 `Text` variants are only `caption` and `body`.
+- **Tool linkage**: each form tool sets two pointers in `tools/list`. `_meta["org.a2ui/ui"]` holds the `a2ui://` URI, `mimeType`, and `visibility`. `_meta.ui` holds `resourceUri: "ui://registration/app"` and `visibility`, which MCP Apps hosts read. The `ui` pointer is never an `a2ui://` URI, because the spec forbids that for MCP Apps hosts.
+- **Capabilities**: `initialize` declares the `org.a2ui/ui` and `io.modelcontextprotocol/ui` extensions and the `resources` capability.
+- **Tool results**: each carries a short text summary and the A2UI messages in an embedded resource (`annotations.audience: ["user"]`, so the JSON stays out of the model's context). There is no `structuredContent` and no HTML. Each result is a complete surface, so it sets `_meta["org.a2ui/ui"].resourceUri` to `[]`. That stops A2UI hosts from hydrating the tool's template on top of it. The MCP App gets the same result and renders the A2UI messages.
+- **Button presses**: the view forwards each A2UI action to the server. Form steps go to `a2ui_action`, and the location search goes to `search_locations`. The view chooses a location itself by setting the `/location` and `/locationText` paths in the data model.
 - After a successful submit the app calls `app.updateModelContext` with the reference and the submitted fields. Claude keeps that for the user's next message and does not reply on its own. Each submit replaces the previous context. A rejected submit stays on the form and stores nothing.
-- The server uses `registerAppResource` and `registerAppTool` from `@modelcontextprotocol/ext-apps/server`, with `McpServer` from `@modelcontextprotocol/sdk`.
 
-Any host that supports MCP Apps (`ui://` iframes) can show the form.
+Hosts without an MCP Apps or A2UI renderer show only the text summary.
 
 ## Tools
 
-`open_registration_form` has visibility `["model", "app"]`, so Claude and the form can both call it. It points at the app with `_meta.ui.resourceUri`. Call it with no arguments to open step 1. The form's buttons call it with `action` set to `next`, `back`, `submit`, or `restart`, plus the form values. Omit `action` or pass `restart` to get an empty step 1.
+`open_registration_form` has visibility `["model", "app"]`, so Claude and the form can both call it. It links to `a2ui://registration/form` and `ui://registration/app`. Call it with no arguments to open step 1. The form's buttons call it with `action` set to `next`, `back`, `submit`, or `restart`, plus the form values. Omit `action` or pass `restart` to get an empty step 1.
 
-`a2ui_action` handles button presses from the form's A2UI surface. The view forwards each A2UI `action` event as `name` (`next`, `back`, `submit`, `restart`) and `context`, which carries the form values from the surface's data model. It returns the next step as an A2UI surface. Other names return `isError`.
+`a2ui_action` handles button presses from the form's A2UI surface. It is a reserved A2UI transport tool, so it has visibility `["app"]` and no layout of its own. The view forwards each A2UI `action` event as `name` (`next`, `back`, `submit`, `restart`) and `context`, which carries the form values from the surface's data model. It returns the next step as an A2UI surface. Other names return `isError`.
 
-`search_locations` has visibility `["app"]`, so only the form calls it. It takes a `query` and searches a fixed list of cities. A blank query returns the first eight. The result is an A2UI list with one button per match. Choosing a button sets the form's location.
+`search_locations` has visibility `["model", "app"]` and links to `a2ui://registration/locations` and `ui://registration/app`, so Claude and the form can both call it. It takes a `query` and searches a fixed list of cities. A blank query returns the first eight. The result is an A2UI list with one button per match. Choosing a button sets the form's location.
 
 ## Steps
 
@@ -38,7 +37,8 @@ Node 24.
 
 ```bash
 cd mcp-type4_1-server && npm install
-npm run dev            # builds dist/index.html, then serves Streamable HTTP at http://localhost:3777/mcp
+npm run build          # builds dist/index.html, which the ui:// resource serves
+npm start              # Streamable HTTP at http://localhost:3777/mcp
 ```
 
 Set `PORT` to use another port.
@@ -51,10 +51,11 @@ npm test
 
 The test builds the app and starts the server over HTTP. It uses a real MCP client and acts as the view: it applies edits to each surface's data model, then forwards the button's action the way `src/main.ts` does. It checks:
 
-- tool visibility, including the app-only location search
+- that the server declares `org.a2ui/ui` and `io.modelcontextprotocol/ui`, and the `resources` capability
+- that every resource resolves: `ui://` as an MCP App and `a2ui://` as `application/a2ui+json`
+- that each form tool links `_meta.ui.resourceUri` to `ui://` and `_meta["org.a2ui/ui"].resourceUri` to `a2ui://`, with the right visibility, and that `a2ui_action` is app-only
 - that the `ui://` resource is a single file with no external scripts or styles
-- that every A2UI resource is registered and resolves to a valid surface
-- that no tool result carries HTML or `structuredContent`
+- that no tool result carries HTML or `structuredContent`, and that each is a self-contained surface
 - location search, a missing pick, and a code that is not in the list
 - server-side errors on each step
 - that Back keeps the entered values

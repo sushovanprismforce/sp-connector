@@ -1,5 +1,5 @@
-// End-to-end test over HTTP. The test acts as the MCP App view: it reads each A2UI surface,
-// edits the data model the way a user would, and forwards button actions the way src/main.ts does.
+// End-to-end test over HTTP. The test acts as an A2UI host: it reads each A2UI surface, edits the
+// data model the way a user would, and forwards button actions the way a renderer does.
 import assert from "node:assert/strict";
 import nodeHttp from "node:http";
 import type { AddressInfo } from "node:net";
@@ -9,6 +9,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { EXTENSION_ID, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import {
   A2UI_ACTIONS,
+  A2UI_EXTENSION_ID,
   A2UI_LOCATIONS_URI,
   A2UI_MIME_TYPE,
   A2UI_URI,
@@ -117,6 +118,7 @@ function surfaceOf(result: CallToolResult, uri = A2UI_URI): A2uiSurface {
   assert.notEqual(result.isError, true, "tool result is not an error");
   assert.deepEqual(result.content.map((item) => item.type), ["text", "resource"], "a text summary, then the A2UI surface");
   assert.equal(result.structuredContent, undefined, "A2UI only: no structuredContent");
+  assert.deepEqual(result._meta, { [A2UI_EXTENSION_ID]: { resourceUri: [] } }, "the result is self-contained");
   const block = result.content[1];
   assert.ok(block.type === "resource", "A2UI resource");
   assert.equal(block.resource.uri, uri);
@@ -259,14 +261,22 @@ await test("health check allows the public host on Vercel", async () => {
   }
 });
 
-await test("server declares the MCP Apps extension", async () => {
-  const extensions = (client.getServerCapabilities() as { extensions?: Record<string, { mimeTypes?: string[] }> })?.extensions;
-  assert.deepEqual(extensions?.[EXTENSION_ID], { mimeTypes: [RESOURCE_MIME_TYPE] });
+await test("server declares the A2UI and MCP Apps extensions", async () => {
+  const extensions = (client.getServerCapabilities() as { extensions?: Record<string, unknown> })?.extensions;
+  assert.deepEqual(extensions, {
+    [A2UI_EXTENSION_ID]: {},
+    [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] },
+  });
+  assert.ok((client.getServerCapabilities() as { resources?: unknown }).resources, "resources capability declared");
 });
 
-await test("every A2UI resource URI is registered and resolves", async () => {
+await test("every resource is registered and resolves", async () => {
   const { resources } = await client.listResources();
-  assert.deepEqual(resources.map((resource) => resource.uri).sort(), [A2UI_LOCATIONS_URI, A2UI_URI, APP_URI].sort());
+  assert.deepEqual(resources.map((resource) => resource.uri).sort(), [APP_URI, A2UI_LOCATIONS_URI, A2UI_URI].sort());
+  const byUri = Object.fromEntries(resources.map((resource) => [resource.uri, resource.mimeType]));
+  assert.equal(byUri[APP_URI], RESOURCE_MIME_TYPE, "the app shell is an MCP App");
+  assert.equal(byUri[A2UI_URI], A2UI_MIME_TYPE);
+  assert.equal(byUri[A2UI_LOCATIONS_URI], A2UI_MIME_TYPE);
   const { contents } = await client.readResource({ uri: A2UI_URI });
   assert.equal(contents[0].mimeType, A2UI_MIME_TYPE);
   const form = checkSurface(JSON.parse("text" in contents[0] ? contents[0].text : "[]") as A2uiMessage[]);
@@ -280,12 +290,33 @@ await test("tools and visibility", async () => {
   const { tools } = await client.listTools();
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
   assert.deepEqual(Object.keys(byName).sort(), ["a2ui_action", "open_registration_form", "search_locations"]);
-  const ui = (byName.open_registration_form._meta as { ui: { resourceUri?: string; visibility: string[] } }).ui;
-  assert.equal(ui.resourceUri, APP_URI);
-  assert.deepEqual(ui.visibility, ["model", "app"]);
-  const searchUi = (byName.search_locations._meta as { ui: { resourceUri?: string; visibility: string[] } }).ui;
-  assert.equal(searchUi.resourceUri, undefined);
-  assert.deepEqual(searchUi.visibility, ["app"]);
+  type Link = { resourceUri?: string; mimeType?: string; visibility: string[] };
+  const metaOf = (name: string) => byName[name]._meta as Record<string, Link>;
+
+  // Each form tool points A2UI hosts at its a2ui:// layout and MCP Apps hosts at the ui:// app.
+  for (const [name, uri, visibility] of [
+    ["open_registration_form", A2UI_URI, ["model", "app"]],
+    ["search_locations", A2UI_LOCATIONS_URI, ["model", "app"]],
+  ] as const) {
+    const meta = metaOf(name);
+    assert.equal(meta[A2UI_EXTENSION_ID].resourceUri, uri, `${name} links its a2ui:// layout`);
+    assert.equal(meta[A2UI_EXTENSION_ID].mimeType, A2UI_MIME_TYPE);
+    assert.deepEqual(meta[A2UI_EXTENSION_ID].visibility, visibility);
+    assert.equal(meta.ui.resourceUri, APP_URI, `${name} has _meta.ui.resourceUri pointing at ui://`);
+    assert.deepEqual(meta.ui.visibility, visibility);
+  }
+
+  // The reserved transport tool is app-only and has no layout of its own.
+  const action = metaOf("a2ui_action");
+  assert.deepEqual(action[A2UI_EXTENSION_ID], { visibility: ["app"] });
+  assert.deepEqual(action.ui, { visibility: ["app"] });
+
+  // The MCP Apps pointer is always ui://, and the A2UI pointer is always a2ui://. Neither is mixed up.
+  for (const tool of tools) {
+    const meta = tool._meta as Record<string, Link>;
+    if (meta.ui.resourceUri !== undefined) assert.match(meta.ui.resourceUri, /^ui:\/\//, tool.name);
+    if (meta[A2UI_EXTENSION_ID].resourceUri !== undefined) assert.match(meta[A2UI_EXTENSION_ID].resourceUri, /^a2ui:\/\//, tool.name);
+  }
 });
 
 await test("ui:// resource is a single-file MCP App with an A2UI view", async () => {

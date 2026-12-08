@@ -1,5 +1,6 @@
-// Event registration as an MCP App. Every UI result is an A2UI v1.0 surface, carried in an
-// application/a2ui+json content block. The MCP App bundle renders those surfaces.
+// Event registration over MCP. Every UI result is an A2UI v1.0 surface. Tools link two ways:
+// `_meta["org.a2ui/ui"]` points at an a2ui:// layout for A2UI hosts, and `_meta.ui` points at a
+// ui:// MCP App for MCP Apps hosts. The MCP App bundle renders the same A2UI surfaces.
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,6 +19,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   A2UI_ACTIONS,
+  A2UI_EXTENSION_ID,
   A2UI_LOCATIONS_URI,
   A2UI_MIME_TYPE,
   A2UI_URI,
@@ -29,9 +31,7 @@ import { DIETARY, TICKETS, emptyForm, type FormValues, type Step } from "./form.
 import { locationByCode, searchLocations } from "./locations.js";
 
 export const APP_URI = "ui://registration/app";
-export const BUNDLE_PATH = fileURLToPath(
-  new URL("./dist/index.html", import.meta.url),
-);
+export const BUNDLE_PATH = fileURLToPath(new URL("./dist/index.html", import.meta.url));
 
 export interface Registration extends FormValues {
   reference: string;
@@ -103,10 +103,27 @@ const readForm = (args: Record<string, unknown>): FormValues => ({
 const firstError = (error: z.ZodError) =>
   error.issues[0]?.message ?? "Invalid input";
 
-// The A2UI JSON goes in an embedded resource for the view only (audience "user"). The text
-// summary is the one part the model reads. No HTML is sent.
+type Visibility = Array<"model" | "app">;
+
+// Tool-to-resource linkage. `org.a2ui/ui` points A2UI hosts at an a2ui:// layout. `ui` points
+// MCP Apps hosts at the ui:// app, which must be a single ui:// URI (the spec forbids a2ui://
+// there). The reserved a2ui_action tool has no layout, so it gets visibility only.
+function toolMeta(a2uiUri: string | undefined, visibility: Visibility) {
+  return {
+    [A2UI_EXTENSION_ID]: {
+      ...(a2uiUri ? { resourceUri: a2uiUri, mimeType: A2UI_MIME_TYPE } : {}),
+      visibility,
+    },
+    ui: { ...(a2uiUri ? { resourceUri: APP_URI } : {}), visibility },
+  };
+}
+
+// The A2UI JSON goes in an embedded resource (audience "user"). The text summary is the one
+// part the model reads. Each result is a complete surface, so `resourceUri: []` tells the host
+// not to hydrate the tool's layout template on top of it.
 function a2uiResult(summary: string, uri: string, messages: unknown[]): CallToolResult {
   return {
+    _meta: { [A2UI_EXTENSION_ID]: { resourceUri: [] } },
     content: [
       { type: "text", text: summary },
       {
@@ -185,11 +202,15 @@ export function createServer(): McpServer {
     { name: "registration-a2ui-mcp-app", version: "1.0.0" },
     {
       capabilities: {
-        extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } },
+        extensions: {
+          [A2UI_EXTENSION_ID]: {},
+          [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] },
+        },
       },
     },
   );
 
+  // The ui:// app shell: the single-file bundle that renders A2UI surfaces inside the host.
   registerAppResource(
     server,
     "Registration MCP App",
@@ -201,11 +222,7 @@ export function createServer(): McpServer {
     },
     async () => ({
       contents: [
-        {
-          uri: APP_URI,
-          mimeType: RESOURCE_MIME_TYPE,
-          text: fs.readFileSync(BUNDLE_PATH, "utf8"),
-        },
+        { uri: APP_URI, mimeType: RESOURCE_MIME_TYPE, text: fs.readFileSync(BUNDLE_PATH, "utf8") },
       ],
     }),
   );
@@ -230,7 +247,7 @@ export function createServer(): McpServer {
           .describe("The step the click came from."),
         ...fields,
       },
-      _meta: { ui: { resourceUri: APP_URI, visibility: ["model", "app"] } },
+      _meta: toolMeta(A2UI_URI, ["model", "app"]),
     },
     async ({ action, step, ...raw }) => respond(runRegistration(action, step, raw)),
   );
@@ -285,6 +302,7 @@ export function createServer(): McpServer {
         timestamp: z.string().optional(),
         context: z.record(z.string(), z.unknown()).optional(),
       },
+      _meta: toolMeta(undefined, ["app"]),
     },
     async ({ name, context = {} }) => {
       if (!(A2UI_ACTIONS as readonly string[]).includes(name)) {
@@ -305,14 +323,15 @@ export function createServer(): McpServer {
       title: "Search Locations",
       description:
         "Searches the location list for the registration form. The form calls this when the user " +
-        "presses Search. A blank query returns the first locations. The result is an A2UI list of matches.",
+        "presses Search, and it can be called directly with a query. A blank query returns the first " +
+        "locations. The result is an A2UI list of matches.",
       inputSchema: {
         query: z
           .string()
           .optional()
           .describe("Text typed into the location search field."),
       },
-      _meta: { ui: { visibility: ["app"] } },
+      _meta: toolMeta(A2UI_LOCATIONS_URI, ["model", "app"]),
     },
     async ({ query = "" }) => {
       const matches = searchLocations(query);

@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { DIETARY, TICKETS, type FormValues, type Step } from "./form.js";
 import { locationLabel, searchLocations } from "./locations.js";
 
+// The A2UI MCP extension: its capability and `_meta` key, and the media type of its resources.
+export const A2UI_EXTENSION_ID = "org.a2ui/ui";
 export const A2UI_MIME_TYPE = "application/a2ui+json";
 export const A2UI_URI = "a2ui://registration/form";
 export const A2UI_LOCATIONS_URI = "a2ui://registration/locations";
